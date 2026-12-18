@@ -1,8 +1,6 @@
 --[[
     Fuga da Instalação — ESP Panel
-    Hosted on GitHub · loadstring via raw.githubusercontent.com
     Toggle: RightControl | Mobile: ≡ button
-    Place in StarterPlayer > StarterPlayerScripts (or loadstring from anywhere)
 ]]
 
 local Players         = game:GetService("Players")
@@ -29,18 +27,20 @@ local COL_BORDER    = Color3.fromRGB(48, 52, 64)
 local ESP_BOX_COLOR    = Color3.fromRGB(255, 70, 70)
 local ESP_LINE_COLOR   = Color3.fromRGB(72, 220, 130)
 local ESP_HEALTH_COLOR = Color3.fromRGB(70, 190, 255)
+local ESP_BEAT_COLOR   = Color3.fromRGB(255, 150, 40)
 
 local State = {
-    EspLine   = false,
-    EspBox    = false,
-    EspHealth = false,
+    EspLine    = false,
+    EspBox     = false,
+    EspHealth  = false,
+    EspBoxBeat = false,
 }
 
 local Drawings = {}
+local BeatBox  = nil
 
---------------------------------------------------------------------------------
 -- Helpers
---------------------------------------------------------------------------------
+
 local function newDrawing(class, props)
     local d = Drawing.new(class)
     for k, v in pairs(props) do d[k] = v end
@@ -66,6 +66,10 @@ local function hideESPField(field)
     end
 end
 
+local function hideBeatBox()
+    if BeatBox then BeatBox.Visible = false end
+end
+
 local function worldToScreen(pos)
     local sp, on = Camera:WorldToViewportPoint(pos)
     if not on or sp.Z <= 0 then return nil end
@@ -73,7 +77,12 @@ local function worldToScreen(pos)
 end
 
 local function getScreenBounds(model)
-    local cf, size = model:GetBoundingBox()
+    local ok, cf, size = pcall(function()
+        local c, s = model:GetBoundingBox()
+        return c, s
+    end)
+    if not ok or not cf then return nil end
+
     local half = size / 2
     local minX, minY = math.huge, math.huge
     local maxX, maxY = -math.huge, -math.huge
@@ -104,9 +113,8 @@ local function getAimPoint(char)
     return h and h.Position or nil
 end
 
---------------------------------------------------------------------------------
 -- Fuga da Instalação: detecção de mapa (lobby vs partida)
---------------------------------------------------------------------------------
+
 local FUGA_MAP_NAMES = { "fuga", "instala", "escape", "facility" }
 
 local function isFugaMap()
@@ -137,9 +145,35 @@ local function inFugaGame()
     return fugaCache.value
 end
 
---------------------------------------------------------------------------------
+-- Caça da Besta
+
+local BEAT_NAMES = { "beat", "beast", "besta", "monster", "entity", "stalker" }
+
+local function isBeatName(name)
+    local ln = name:lower()
+    for _, pat in ipairs(BEAT_NAMES) do
+        if ln:find(pat) then return true end
+    end
+    return false
+end
+
+local function findBeat()
+    for _, inst in ipairs(workspace:GetChildren()) do
+        if inst:IsA("Model") and isBeatName(inst.Name) and inst ~= LocalPlayer.Character then
+            return inst
+        end
+    end
+    for _, desc in ipairs(workspace:GetDescendants()) do
+        if desc:IsA("Model") and isBeatName(desc.Name) then
+            local hasRoot = desc:FindFirstChild("HumanoidRootPart") or desc:FindFirstChild("Head")
+            if hasRoot then return desc end
+        end
+    end
+    return nil
+end
+
 -- ESP
---------------------------------------------------------------------------------
+
 local espAccum = 0
 local espInterval = 1 / ESP_FPS
 
@@ -148,8 +182,10 @@ RunService.Heartbeat:Connect(function(dt)
     if espAccum < espInterval then return end
     espAccum = 0
 
-    if not (State.EspLine or State.EspBox or State.EspHealth) then
-        hideAllESP(); return
+    if not (State.EspLine or State.EspBox or State.EspHealth or State.EspBoxBeat) then
+        hideAllESP()
+        hideBeatBox()
+        return
     end
 
     local ok, err = pcall(function()
@@ -157,64 +193,93 @@ RunService.Heartbeat:Connect(function(dt)
         local origin = Vector2.new(vp.X / 2, vp.Y)
         local inMatch = inFugaGame()
 
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player == LocalPlayer then continue end
-            local char = player.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if not (char and hum and hum.Health > 0) then
-                destroyDrawings(player); continue
+        -- ESP players
+        if State.EspLine or State.EspBox or State.EspHealth then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player == LocalPlayer then continue end
+                local char = player.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not (char and hum and hum.Health > 0) then
+                    destroyDrawings(player); continue
+                end
+
+                if not inMatch then
+                    destroyDrawings(player); continue
+                end
+
+                local set = Drawings[player]
+                if not set then
+                    set = {
+                        Box    = newDrawing("Square", { Thickness = 1.5, Color = ESP_BOX_COLOR, Filled = false, Visible = false }),
+                        Line   = newDrawing("Line",   { Thickness = 1.5, Color = ESP_LINE_COLOR, Visible = false }),
+                        Health = newDrawing("Square", { Thickness = 0, Color = ESP_HEALTH_COLOR, Filled = true, Visible = false }),
+                    }
+                    Drawings[player] = set
+                end
+
+                local minX, minY, maxX, maxY = getScreenBounds(char)
+                local aimScreen = getAimPoint(char)
+                aimScreen = aimScreen and worldToScreen(aimScreen)
+                if not (minX and aimScreen) then
+                    set.Box.Visible, set.Line.Visible, set.Health.Visible = false, false, false
+                    continue
+                end
+
+                local w, h = maxX - minX, maxY - minY
+
+                set.Box.Visible = State.EspBox
+                if State.EspBox then
+                    set.Box.Position = Vector2.new(minX, minY)
+                    set.Box.Size = Vector2.new(w, h)
+                end
+                set.Line.Visible = State.EspLine
+                if State.EspLine then
+                    set.Line.From = origin
+                    set.Line.To = aimScreen
+                end
+                set.Health.Visible = State.EspHealth
+                if State.EspHealth then
+                    local frac = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+                    local hh = h * frac
+                    set.Health.Position = Vector2.new(minX - 5, minY + (h - hh))
+                    set.Health.Size = Vector2.new(3, hh)
+                end
+            end
+        end
+
+        -- ESP Besta
+        if State.EspBoxBeat then
+            if not BeatBox then
+                BeatBox = newDrawing("Square", {
+                    Thickness = 2,
+                    Color = ESP_BEAT_COLOR,
+                    Filled = false,
+                    Visible = false,
+                })
             end
 
-            -- só desenha se estiver na partida do Fuga
-            if not inMatch then
-                destroyDrawings(player); continue
+            local beat = inMatch and findBeat() or nil
+            if beat then
+                local minX, minY, maxX, maxY = getScreenBounds(beat)
+                if minX then
+                    BeatBox.Visible = true
+                    BeatBox.Position = Vector2.new(minX, minY)
+                    BeatBox.Size = Vector2.new(maxX - minX, maxY - minY)
+                else
+                    BeatBox.Visible = false
+                end
+            else
+                BeatBox.Visible = false
             end
-
-            local set = Drawings[player]
-            if not set then
-                set = {
-                    Box    = newDrawing("Square", { Thickness = 1.5, Color = ESP_BOX_COLOR, Filled = false, Visible = false }),
-                    Line   = newDrawing("Line",   { Thickness = 1.5, Color = ESP_LINE_COLOR, Visible = false }),
-                    Health = newDrawing("Square", { Thickness = 0, Color = ESP_HEALTH_COLOR, Filled = true, Visible = false }),
-                }
-                Drawings[player] = set
-            end
-
-            local minX, minY, maxX, maxY = getScreenBounds(char)
-            local aimScreen = getAimPoint(char)
-            aimScreen = aimScreen and worldToScreen(aimScreen)
-            if not (minX and aimScreen) then
-                set.Box.Visible, set.Line.Visible, set.Health.Visible = false, false, false
-                continue
-            end
-
-            local w, h = maxX - minX, maxY - minY
-
-            set.Box.Visible = State.EspBox
-            if State.EspBox then
-                set.Box.Position = Vector2.new(minX, minY)
-                set.Box.Size = Vector2.new(w, h)
-            end
-            set.Line.Visible = State.EspLine
-            if State.EspLine then
-                set.Line.From = origin
-                set.Line.To = aimScreen
-            end
-            set.Health.Visible = State.EspHealth
-            if State.EspHealth then
-                local frac = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
-                local hh = h * frac
-                set.Health.Position = Vector2.new(minX - 5, minY + (h - hh))
-                set.Health.Size = Vector2.new(3, hh)
-            end
+        else
+            hideBeatBox()
         end
     end)
     if not ok then warn("[FugaPanel] ESP error:", err) end
 end)
 
---------------------------------------------------------------------------------
 -- GUI
---------------------------------------------------------------------------------
+
 local function corner(p, r)
     local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r or 8); c.Parent = p; return c
 end
@@ -231,7 +296,7 @@ ScreenGui.DisplayOrder = 999
 ScreenGui.Parent = CoreGui
 
 local shadow = Instance.new("Frame")
-shadow.Size = UDim2.new(0, 248, 0, 258)
+shadow.Size = UDim2.new(0, 248, 0, 314)
 shadow.Position = UDim2.new(0, 16, 0, 18)
 shadow.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
 shadow.BackgroundTransparency = 0.55
@@ -241,7 +306,7 @@ shadow.Parent = ScreenGui
 corner(shadow, 14)
 
 local Main = Instance.new("Frame")
-Main.Size = UDim2.new(0, 244, 0, 254)
+Main.Size = UDim2.new(0, 244, 0, 310)
 Main.Position = UDim2.new(0, 18, 0, 20)
 Main.BackgroundColor3 = COL_BG
 Main.BorderSizePixel = 0
@@ -455,8 +520,12 @@ local function makeToggle(order, label, desc, key)
         if not State[key] then
             if key == "EspBox" then hideESPField("Box")
             elseif key == "EspLine" then hideESPField("Line")
-            elseif key == "EspHealth" then hideESPField("Health") end
-            if not (State.EspLine or State.EspBox or State.EspHealth) then hideAllESP() end
+            elseif key == "EspHealth" then hideESPField("Health")
+            elseif key == "EspBoxBeat" then hideBeatBox() end
+            if not (State.EspLine or State.EspBox or State.EspHealth or State.EspBoxBeat) then
+                hideAllESP()
+                hideBeatBox()
+            end
         end
     end)
 
@@ -467,6 +536,7 @@ end
 makeToggle(1, "Esp Line", "linha da base até o alvo", "EspLine")
 makeToggle(2, "Esp Box", "caixa no jogador (sem nome)", "EspBox")
 makeToggle(3, "Esp Health", "barra de vida na lateral", "EspHealth")
+makeToggle(4, "Esp Box Beat", "caixa na besta do mapa", "EspBoxBeat")
 
 local Footer = Instance.new("TextLabel")
 Footer.Size = UDim2.new(1, -24, 0, 16)
@@ -479,9 +549,8 @@ Footer.TextSize = 10
 Footer.ZIndex = 3
 Footer.Parent = Main
 
---------------------------------------------------------------------------------
 -- Drag
---------------------------------------------------------------------------------
+
 local dragging, dragStart, startPos = false, nil, nil
 
 Header.InputBegan:Connect(function(input)
@@ -505,9 +574,8 @@ UserInputService.InputChanged:Connect(function(input)
     end
 end)
 
---------------------------------------------------------------------------------
 -- Panel toggle
---------------------------------------------------------------------------------
+
 local panelVisible = true
 local function setVisible(v)
     panelVisible = v
@@ -526,7 +594,7 @@ end)
 
 local fab = Instance.new("TextButton")
 fab.Size = UDim2.new(0, 42, 0, 42)
-fab.Position = UDim2.new(0, 18, 0, 284)
+fab.Position = UDim2.new(0, 18, 0, 340)
 fab.BackgroundColor3 = COL_HEADER
 fab.BorderSizePixel = 0
 fab.Text = "≡"
@@ -541,9 +609,8 @@ stroke(fab, COL_BORDER, 1)
 
 fab.MouseButton1Click:Connect(function() setVisible(not panelVisible) end)
 
---------------------------------------------------------------------------------
 -- Pill: lobby / partida
---------------------------------------------------------------------------------
+
 task.spawn(function()
     while task.wait(0.5) do
         local n = 0
